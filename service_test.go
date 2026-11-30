@@ -3,8 +3,10 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -92,6 +94,58 @@ func TestOrderRetryAndConflict(t *testing.T) {
 	_ = json.Unmarshal(w.Body.Bytes(), &evidence)
 	if w.Code != 200 || evidence.LedgerTotal != nil || evidence.OrderRevision != "" {
 		t.Fatalf("conflict inherited accepted outcome: %+v", evidence)
+	}
+}
+
+func TestPromotionIsPartOfReplayIdentity(t *testing.T) {
+	const legacyIdentity = `{"order_id":"promo-order","sku":"COFFEE-250","quantity":6}`
+	const currentIdentity = `{"order_id":"promo-order","sku":"COFFEE-250","quantity":6,"promotion_code":"WELCOME100"}`
+	for _, tc := range []struct {
+		name   string
+		legacy bool
+	}{
+		{name: "current order"},
+		{name: "order with legacy digest", legacy: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, store := testService()
+			request := CheckoutRequest{OrderID: "promo-order", SKU: "COFFEE-250", Quantity: 6, PromotionCode: "WELCOME100"}
+			w, accepted := submit(t, s, request)
+			if w.Code != http.StatusCreated || accepted.LedgerTotal == nil || *accepted.LedgerTotal != 5900 {
+				t.Fatalf("create: status=%d, receipt=%+v", w.Code, accepted)
+			}
+			order := store.orders[request.OrderID]
+			if tc.legacy {
+				// This is the original encoding used for persisted orders.
+				order.RequestSHA256 = fmt.Sprintf("%x", sha256.Sum256([]byte(legacyIdentity)))
+				store.orders[request.OrderID] = order
+			}
+			s.build.Revision = "build-next"
+			w, replay := submit(t, s, request)
+			if w.Code != http.StatusOK || w.Header().Get("Idempotency-Replayed") != "true" ||
+				replay.OrderRevision != accepted.OrderRevision || replay.LedgerTotal == nil || *replay.LedgerTotal != 5900 {
+				t.Fatalf("matching promotion was not replayed: status=%d, receipt=%+v", w.Code, replay)
+			}
+
+			for _, promotion := range []string{"SAVE10", ""} {
+				changed := request
+				changed.PromotionCode = promotion
+				w, conflict := submit(t, s, changed)
+				if w.Code != http.StatusConflict || conflict.ErrorCode != "order_id_conflict" ||
+					w.Header().Get("Idempotency-Replayed") != "" || conflict.LedgerTotal != nil {
+					t.Errorf("promotion %q: status=%d, receipt=%+v", promotion, w.Code, conflict)
+				}
+				if conflict.RequestedPromotionCode == nil || *conflict.RequestedPromotionCode != promotion {
+					t.Errorf("attempted promotion %q was not recorded", promotion)
+				}
+			}
+			if got := store.orders[request.OrderID]; got.Request != order.Request || got.RequestSHA256 != order.RequestSHA256 {
+				t.Errorf("replay modified the stored request: %+v", got)
+			}
+			if want := fmt.Sprintf("%x", sha256.Sum256([]byte(currentIdentity))); !tc.legacy && order.RequestSHA256 != want {
+				t.Errorf("new order digest = %s, want %s", order.RequestSHA256, want)
+			}
+		})
 	}
 }
 
