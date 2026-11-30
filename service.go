@@ -47,10 +47,14 @@ func (s *service) routes() http.Handler {
 }
 func requestDigest(request CheckoutRequest) string {
 	identity := struct {
-		OrderID  string `json:"order_id"`
-		SKU      string `json:"sku"`
-		Quantity int    `json:"quantity"`
-	}{OrderID: request.OrderID, SKU: request.SKU, Quantity: request.Quantity}
+		OrderID       string `json:"order_id"`
+		SKU           string `json:"sku"`
+		Quantity      int    `json:"quantity"`
+		PromotionCode string `json:"promotion_code,omitempty"`
+	}{
+		OrderID: request.OrderID, SKU: request.SKU, Quantity: request.Quantity,
+		PromotionCode: request.PromotionCode,
+	}
 	data, _ := json.Marshal(identity)
 	sum := sha256.Sum256(data)
 	return hex.EncodeToString(sum[:])
@@ -78,12 +82,11 @@ func (s *service) createOrder(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	receipt.OrderID = request.OrderID
-	digest := requestDigest(request)
 	// Check request identity before today's catalogue so an accepted order can
 	// still be replayed after prices or promotion availability change.
 	previous, err := s.store.ReadOrder(ctx, request.OrderID)
 	if err == nil {
-		s.replay(ctx, w, receipt, previous, digest)
+		s.replay(ctx, w, receipt, previous, request)
 		return
 	}
 	if !errors.Is(err, errNotFound) {
@@ -98,7 +101,7 @@ func (s *service) createOrder(w http.ResponseWriter, r *http.Request) {
 	receipt.UnitPrice, receipt.Discount, receipt.Currency = product.UnitPrice, discount, product.Currency
 	receipt.HTTPStatus = http.StatusCreated
 	receipt.OrderRevision = receipt.Revision
-	order := Order{Request: request, RequestSHA256: digest, Receipt: receipt, Ledger: checkout(&receipt)}
+	order := Order{Request: request, RequestSHA256: requestDigest(request), Receipt: receipt, Ledger: checkout(&receipt)}
 	created, err := s.store.CreateOrder(ctx, order)
 	if err != nil {
 		// A transport failure may follow a successful commit. The same order ID
@@ -112,14 +115,27 @@ func (s *service) createOrder(w http.ResponseWriter, r *http.Request) {
 			s.complete(ctx, w, receipt, http.StatusServiceUnavailable, "order_store_unavailable")
 			return
 		}
-		s.replay(ctx, w, receipt, previous, digest)
+		s.replay(ctx, w, receipt, previous, request)
 		return
 	}
 	receipt.LedgerTotal, receipt.LedgerWrites = &order.Ledger.Total, &order.Ledger.Writes
 	s.complete(ctx, w, receipt, http.StatusCreated, "")
 }
-func (s *service) replay(ctx context.Context, w http.ResponseWriter, receipt Receipt, previous Order, digest string) {
-	if previous.RequestSHA256 != digest {
+func matchesAcceptedRequest(previous Order, request CheckoutRequest) bool {
+	if previous.Request != request {
+		return false
+	}
+	if previous.RequestSHA256 == requestDigest(request) {
+		return true
+	}
+	// Older digests omit the promotion. Allow that encoding only after the
+	// full request, including the persisted promotion, matches.
+	request.PromotionCode = ""
+	return previous.RequestSHA256 == requestDigest(request)
+}
+
+func (s *service) replay(ctx context.Context, w http.ResponseWriter, receipt Receipt, previous Order, request CheckoutRequest) {
+	if !matchesAcceptedRequest(previous, request) {
 		s.complete(ctx, w, receipt, http.StatusConflict, "order_id_conflict")
 		return
 	}
